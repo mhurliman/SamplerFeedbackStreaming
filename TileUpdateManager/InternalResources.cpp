@@ -332,7 +332,7 @@ void Streaming::InternalResources::ResolveFeedback(ID3D12GraphicsCommandList1 * 
     // resolve the min mip map
     // can resolve directly to a host readable buffer
     out_pCmdList->ResolveSubresourceRegion(
-        resolveI Dest,
+        resolveDest,
         0,                   // decode target only has 1 layer (or is a buffer)
         0, 0,
         m_feedbackResource.Get(),

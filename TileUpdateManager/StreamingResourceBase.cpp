@@ -409,6 +409,32 @@ void Streaming::StreamingResourceBase::ProcessFeedback(UINT64 in_frameFenceCompl
         //------------------------------------------------------------------
         // update the refcount of each tile based on feedback
         //------------------------------------------------------------------
+        if (SamplerFeedbackMode::MipRegionUsed == m_resources->GetFeedbackMode())
+        {
+            // mapped host feedback buffer, containing one region grid per standard mip
+            const UINT8* pResolvedData = nullptr;
+            ID3D12Resource* pResolvedResource = m_resources->GetResolvedReadbackMipRegionUsed(feedbackIndex);
+            pResolvedResource->Map(0, nullptr, (void**)&pResolvedData);
+
+            TileReference* pTileRow = m_tileReferences.data();
+            for (UINT y = 0; y < height; y++)
+            {
+                for (UINT x = 0; x < width; x++)
+                {
+                    // convert per-mip "region used" flags to the min mip, then proceed exactly as with min mip feedback
+                    UINT8 desired = GetMinMipFromMipRegionUsed(pResolvedData, x, y);
+                    UINT8 initialValue = pTileRow[x];
+                    if (desired != initialValue) { changed = true; }
+                    SetMinMip(initialValue, x, y, desired);
+                    pTileRow[x] = desired;
+                }
+                pTileRow += width;
+            }
+
+            D3D12_RANGE emptyRange{ 0,0 };
+            pResolvedResource->Unmap(0, &emptyRange);
+        }
+        else
         {
             // mapped host feedback buffer
             UINT8* pResolvedData = nullptr;
@@ -460,6 +486,29 @@ void Streaming::StreamingResourceBase::ProcessFeedback(UINT64 in_frameFenceCompl
     {
         SetResidencyChanged();
     }
+}
+
+//-----------------------------------------------------------------------------
+// with MIP_REGION_USED, each mip s has its own region grid (region = tile), so the region in mip s covering
+// top-level tile (x,y) is (x>>s, y>>s). the min mip for (x,y) is the most detailed mip whose covering region was used.
+// SetMinMip() then references that tile and all coarser tiles covering (x,y). in aggregate, exactly the sampled tiles
+// and their coarser dependencies become resident, the same set min mip feedback produces.
+//-----------------------------------------------------------------------------
+UINT8 Streaming::StreamingResourceBase::GetMinMipFromMipRegionUsed(const UINT8* in_pResolvedData, UINT in_x, UINT in_y) const
+{
+    const auto& layout = m_resources->GetMipRegionUsedLayout();
+    for (UINT s = 0; s < m_maxMip; s++)
+    {
+        const auto& mip = layout[s];
+        const UINT x = in_x >> s;
+        const UINT y = in_y >> s;
+        if ((x < mip.Footprint.Width) && (y < mip.Footprint.Height) &&
+            in_pResolvedData[mip.Offset + (UINT64(y) * mip.Footprint.RowPitch) + x])
+        {
+            return UINT8(s);
+        }
+    }
+    return m_maxMip; // no standard mip was sampled
 }
 
 //-----------------------------------------------------------------------------
@@ -913,7 +962,7 @@ void Streaming::StreamingResourceBase::ClearFeedback(ID3D12GraphicsCommandList* 
 //-----------------------------------------------------------------------------
 // command to resolve feedback to the appropriate non-opaque buffer
 //-----------------------------------------------------------------------------
-void Streaming::StreamingResourceBase::ResolveFeedback(ID3D12GraphicsCommandList1* out_pCmdList)
+void Streaming::StreamingResourceBase::QueueFeedbackReadback()
 {
     // move to next readback index
     m_readbackIndex = (m_readbackIndex + 1) % m_queuedFeedback.size();
@@ -922,8 +971,41 @@ void Streaming::StreamingResourceBase::ResolveFeedback(ID3D12GraphicsCommandList
     auto& f = m_queuedFeedback[m_readbackIndex];
     f.m_renderFenceForFeedback = m_pTileUpdateManager->GetFrameFenceValue();
     f.m_feedbackQueued = true;
+}
 
+void Streaming::StreamingResourceBase::ResolveFeedback(ID3D12GraphicsCommandList1* out_pCmdList)
+{
+    QueueFeedbackReadback();
     m_resources->ResolveFeedback(out_pCmdList, m_readbackIndex);
+}
+
+//-----------------------------------------------------------------------------
+// MIP_REGION_USED: decode into a (shared) decode target. ReadbackFeedbackMipRegionUsed() must follow,
+// with the same decode target, before the decode target is re-used
+//-----------------------------------------------------------------------------
+void Streaming::StreamingResourceBase::ResolveFeedbackMipRegionUsed(ID3D12GraphicsCommandList1* out_pCmdList, ID3D12Resource* in_pDecodeTarget)
+{
+    QueueFeedbackReadback();
+    m_resources->ResolveFeedbackMipRegionUsed(out_pCmdList, in_pDecodeTarget);
+}
+
+void Streaming::StreamingResourceBase::ReadbackFeedbackMipRegionUsed(ID3D12GraphicsCommandList* out_pCmdList, ID3D12Resource* in_pDecodeTarget)
+{
+    m_resources->ReadbackFeedbackMipRegionUsed(out_pCmdList, in_pDecodeTarget, m_readbackIndex);
+}
+
+//-----------------------------------------------------------------------------
+// switch feedback map format
+// feedback already queued was written in the previous format, so discard it
+//-----------------------------------------------------------------------------
+void Streaming::StreamingResourceBase::SetFeedbackMode(ID3D12Device8* in_pDevice, SamplerFeedbackMode in_mode)
+{
+    ASSERT(!m_pTileUpdateManager->GetWithinFrame());
+    m_resources->SetFeedbackMode(in_pDevice, in_mode);
+    for (auto& f : m_queuedFeedback)
+    {
+        f.m_feedbackQueued = false;
+    }
 }
 
 #if RESOLVE_TO_TEXTURE

@@ -330,17 +330,38 @@ void Gui::Draw(ID3D12GraphicsCommandList* in_pCommandList,
     //---------------------------------------------------------------------
     {
         DrawLineGraph(m_bandwidthHistory, m_bandwidthHistoryIndex, ImVec2(m_width, 50.0f));
+
+        // all displayed timings are exponentially smoothed
+        m_gpuFeedbackTime.Update(in_drawParams.m_gpuFeedbackTime);
+        m_gpuDrawTime.Update(in_drawParams.m_gpuDrawTime);
+        m_gpuFeedbackClearTime.Update(in_drawParams.m_gpuFeedbackClearTime);
+        m_gpuFeedbackResolveTime.Update(in_drawParams.m_gpuFeedbackResolveTime);
+        m_gpuFeedbackReadbackTime.Update(in_drawParams.m_gpuFeedbackReadbackTime);
+        m_cpuFeedbackTime.Update(in_drawParams.m_cpuFeedbackTime);
+        m_cpuDrawTime.Update(in_drawParams.m_cpuDrawTime);
+        if (m_cpuTimes.HasDelta())
+        {
+            m_cpuFrameTime.Update(m_cpuTimer.GetSecondsFromDelta(m_cpuTimes.GetMostRecentDelta()));
+        }
+
         // GPU timers
         ImGui::Text("GPU ms: Feedback |   Draw");
         ImGui::Text("         %7.2f | %6.3f",
-            in_drawParams.m_gpuFeedbackTime * 1000.f,
-            in_drawParams.m_gpuDrawTime * 1000.f);
+            m_gpuFeedbackTime.Get() * 1000.f,
+            m_gpuDrawTime.Get() * 1000.f);
+        // GPU feedback timers, per stage
+        ImGui::Text("Feedback ms: Clear | Resolve | Readback");
+        ImGui::Text("             %5.3f | %7.3f | %8.3f",
+            m_gpuFeedbackClearTime.Get() * 1000.f,
+            m_gpuFeedbackResolveTime.Get() * 1000.f,
+            m_gpuFeedbackReadbackTime.Get() * 1000.f);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("GPU time for sampler feedback clears, resolves, and readback copies\nexponentially smoothed");
         // CPU timers
         ImGui::Separator();
         ImGui::Text("CPU ms: Feedback |  Draw  |  Frame");
         ImGui::Text("         %7.2f | %6.2f | %6.2f",
-            in_drawParams.m_cpuFeedbackTime * 1000.f, in_drawParams.m_cpuDrawTime * 1000.f,
-            (1000.f * m_cpuTimer.GetSecondsFromDelta(m_cpuTimes.GetRange())) / (float)m_cpuTimes.GetNumEntries());
+            m_cpuFeedbackTime.Get() * 1000.f, m_cpuDrawTime.Get() * 1000.f,
+            m_cpuFrameTime.Get() * 1000.f);
     }
 
     //---------------------------------------------------------------------
@@ -391,6 +412,8 @@ void Gui::Draw(ID3D12GraphicsCommandList* in_pCommandList,
     {
         ImGui::Indent(indent);
         out_buttonChanges.m_directStorageToggle = ImGui::Checkbox("DirectStorage", &in_args.m_useDirectStorage);
+        out_buttonChanges.m_feedbackModeToggle = ImGui::Checkbox("Mip Region Used Feedback", &in_args.m_feedbackMipRegionUsed);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Sampler feedback format: MIP_REGION_USED_OPAQUE (checked) or MIN_MIP_OPAQUE");
         ImGui::Checkbox("VSync", &in_args.m_vsyncEnabled);
 
         out_buttonChanges.m_frustumToggle = ImGui::Checkbox("Lock Frustum", &in_args.m_visualizeFrustum);

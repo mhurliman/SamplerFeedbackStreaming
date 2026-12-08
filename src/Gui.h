@@ -28,7 +28,7 @@
 
 #include "D3D12GpuTimer.h"
 #include "CommandLineArgs.h"
-#include "Timer.h" // for AverageOver
+#include "Timer.h" // for ExponentialAverage
 
 class Gui
 {
@@ -43,6 +43,9 @@ public:
     {
         float m_gpuDrawTime;       // time to draw the objects
         float m_gpuFeedbackTime;   // time to clear & resolve feedback and upload residency maps
+        float m_gpuFeedbackClearTime;    // time to clear feedback resources
+        float m_gpuFeedbackResolveTime;  // time to resolve feedback resources
+        float m_gpuFeedbackReadbackTime; // time to copy resolved feedback to cpu-readable buffers
         float m_cpuDrawTime;       // time cpu is submitting draw calls (render thread)
         float m_cpuFeedbackTime;   // time cpu is working on feedback & related datastructures (update thread)
         int m_scrollMipDim;
@@ -57,6 +60,7 @@ public:
     struct ButtonChanges
     {
         bool m_directStorageToggle{ false };
+        bool m_feedbackModeToggle{ false };
         bool m_frustumToggle{ false };
         bool m_visualizationChange{ false };
         bool m_toggleDemoMode{ false };
@@ -85,6 +89,18 @@ private:
 
     TotalSince m_cpuTimes;
     TotalSince m_numUploads;
+
+    // displayed timings are noisy frame-to-frame, so show exponentially smoothed values
+    // alpha 0.05: each frame contributes 5%, a step change is ~95% reflected after ~60 frames
+    static constexpr float m_timingSmoothing = 0.05f;
+    ExponentialAverage m_gpuFeedbackTime{ m_timingSmoothing };
+    ExponentialAverage m_gpuDrawTime{ m_timingSmoothing };
+    ExponentialAverage m_gpuFeedbackClearTime{ m_timingSmoothing };
+    ExponentialAverage m_gpuFeedbackResolveTime{ m_timingSmoothing };
+    ExponentialAverage m_gpuFeedbackReadbackTime{ m_timingSmoothing };
+    ExponentialAverage m_cpuFeedbackTime{ m_timingSmoothing };
+    ExponentialAverage m_cpuDrawTime{ m_timingSmoothing };
+    ExponentialAverage m_cpuFrameTime{ m_timingSmoothing };
     RawCpuTimer m_cpuTimer;
 
     static constexpr int m_historySize = 128;

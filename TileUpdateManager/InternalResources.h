@@ -49,8 +49,27 @@ namespace Streaming
         ID3D12Resource* GetResolvedFeedback() const { return m_resolvedResource.Get(); }
 #endif
 
-        ID3D12Resource* GetOpaqueFeedback() const { return m_feedbackResource.Get(); }
-        ID3D12DescriptorHeap* GetClearUavHeap() const { return m_clearUavHeap.Get(); }
+        // the feedback map for the active SamplerFeedbackMode
+        ID3D12Resource* GetOpaqueFeedback() const;
+        // CPU descriptor of the UAV for the active feedback map. copied into the application's heap by CreateFeedbackView()
+        D3D12_CPU_DESCRIPTOR_HANDLE GetFeedbackUavDescriptor() const;
+
+        // switch feedback map format. MIP_REGION_USED resources are created on first use
+        void SetFeedbackMode(ID3D12Device8* in_pDevice, SamplerFeedbackMode in_mode);
+        SamplerFeedbackMode GetFeedbackMode() const { return m_feedbackMode; }
+
+        //--------------------------------------------
+        // MIP_REGION_USED feedback
+        //--------------------------------------------
+        // required dimensions of the decode target
+        const MipRegionUsedDecodeDesc& GetMipRegionUsedDecodeDesc() const { return m_mipRegionUsedDecodeDesc; }
+        // decode the opaque feedback into a shared R8_UINT texture with a full mip chain
+        void ResolveFeedbackMipRegionUsed(ID3D12GraphicsCommandList1* out_pCmdList, ID3D12Resource* in_pDecodeTarget);
+        // copy the region grid of each standard mip from the decode target to a cpu-readable buffer
+        void ReadbackFeedbackMipRegionUsed(ID3D12GraphicsCommandList* out_pCmdList, ID3D12Resource* in_pDecodeTarget, UINT in_index);
+        ID3D12Resource* GetResolvedReadbackMipRegionUsed(UINT in_index) const { return m_resolvedReadbackMipRegionUsed[in_index].Get(); }
+        // where each standard mip's region grid lives within the readback buffer
+        const std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>& GetMipRegionUsedLayout() const { return m_mipRegionUsedLayout; }
 
         UINT GetNumTilesWidth() const { return m_tiling[0].WidthInTiles; }
         UINT GetNumTilesHeight() const { return m_tiling[0].HeightInTiles; }
@@ -72,8 +91,22 @@ namespace Streaming
         ComPtr<ID3D12Resource> m_tiledResourceAlloc;     // notify thread creates new tiled resource, to be swapped in later
         ComPtr<ID3D12Resource> m_tiledResourceDelete;    // resource in pergatory is moved here to be deleted by notify thread
 
+        SamplerFeedbackMode m_feedbackMode{ SamplerFeedbackMode::MinMip };
+
         ComPtr<ID3D12Resource2> m_feedbackResource;
-        ComPtr<ID3D12DescriptorHeap> m_clearUavHeap; // CPU heap to clear the feedback
+        // CPU heap to clear the feedback. one descriptor per SamplerFeedbackMode
+        ComPtr<ID3D12DescriptorHeap> m_clearUavHeap;
+        UINT m_clearUavDescriptorSize{ 0 };
+
+        // MIP_REGION_USED feedback map and per-swap-buffer readback buffers. created on first use
+        ComPtr<ID3D12Resource2> m_feedbackResourceMipRegionUsed;
+        std::vector<ComPtr<ID3D12Resource>> m_resolvedReadbackMipRegionUsed;
+        std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> m_mipRegionUsedLayout;
+        MipRegionUsedDecodeDesc m_mipRegionUsedDecodeDesc;
+        UINT m_numReadbackBuffers{ 0 };
+
+        ComPtr<ID3D12Resource2> CreateFeedbackMap(ID3D12Device8* in_pDevice, DXGI_FORMAT in_format, D3D12_CPU_DESCRIPTOR_HANDLE in_uavDescriptor);
+        void CreateMipRegionUsedResources(ID3D12Device8* in_pDevice);
 
 #if RESOLVE_TO_TEXTURE
         // feedback resolved on gpu for visualization

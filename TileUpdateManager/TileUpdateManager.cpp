@@ -71,6 +71,10 @@ StreamingResource* Streaming::TileUpdateManagerBase::CreateStreamingResource(con
 
     Streaming::FileHandle* pFileHandle = m_dataUploader.OpenFile(in_filename);
     auto pRsrc = new Streaming::StreamingResourceBase(in_filename, pFileHandle, (Streaming::TileUpdateManagerSR*)this, (Streaming::Heap*)in_pHeap);
+    if (SamplerFeedbackMode::MinMip != m_feedbackMode)
+    {
+        pRsrc->SetFeedbackMode(m_device.Get(), m_feedbackMode);
+    }
     m_streamingResources.push_back(pRsrc);
     m_numStreamingResourcesChanged = true;
 
@@ -125,8 +129,12 @@ void Streaming::TileUpdateManagerBase::QueueFeedback(StreamingResource* in_pReso
 
 #if RESOLVE_TO_TEXTURE
     // resolve to texture incurs a subsequent copy to linear buffer
-    m_barrierUavToResolveSrc.push_back(CD3DX12_RESOURCE_BARRIER::Transition(pResource->GetResolvedFeedback(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RESOLVE_DEST));
-    m_barrierResolveSrcToUav.push_back(CD3DX12_RESOURCE_BARRIER::Transition(pResource->GetResolvedFeedback(), D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE));
+    // (MIP_REGION_USED decodes to shared decode targets instead, which are transitioned per batch in EndFrame())
+    if (SamplerFeedbackMode::MinMip == m_feedbackMode)
+    {
+        m_barrierUavToResolveSrc.push_back(CD3DX12_RESOURCE_BARRIER::Transition(pResource->GetResolvedFeedback(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RESOLVE_DEST));
+        m_barrierResolveSrcToUav.push_back(CD3DX12_RESOURCE_BARRIER::Transition(pResource->GetResolvedFeedback(), D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE));
+    }
 #endif
 }
 
@@ -146,7 +154,158 @@ float Streaming::TileUpdateManagerBase::GetGpuStreamingTime() const { return m_d
 float Streaming::TileUpdateManagerBase::GetTotalTileCopyLatency() const { return m_dataUploader.GetApproximateTileCopyLatency(); }
 
 // the total time the GPU spent resolving feedback during the previous frame
-float Streaming::TileUpdateManagerBase::GetGpuTime() const { return m_gpuTimerResolve.GetTimes()[m_renderFrameIndex].first; }
+float Streaming::TileUpdateManagerBase::GetGpuTime() const { return GetFeedbackTimeSum(GetResolveTimerIndex(0)); }
+
+float Streaming::TileUpdateManagerBase::GetFeedbackTimeSum(UINT in_firstIndex) const
+{
+    float sum = 0;
+    for (UINT i = 0; i < m_maxTimedFeedbackBatches; i++)
+    {
+        sum += GetFeedbackTime(in_firstIndex + i);
+    }
+    return sum;
+}
+
+// gpu time for each stage of feedback processing, from the most recently read-back frame
+TileUpdateManager::GpuFeedbackTimes Streaming::TileUpdateManagerBase::GetGpuFeedbackTimes() const
+{
+    GpuFeedbackTimes times;
+    times.m_clear = GetFeedbackTime(GetClearTimerIndex());
+    times.m_resolve = GetFeedbackTimeSum(GetResolveTimerIndex(0));
+    times.m_readback = GetFeedbackTimeSum(GetReadbackTimerIndex(0));
+    return times;
+}
+
+//-----------------------------------------------------------------------------
+// switch the sampler feedback format for all streaming resources
+// the application must have waited for the GPU to finish work referencing feedback resources,
+// and must re-create feedback views afterwards (see SamplerFeedbackStreaming.h)
+//-----------------------------------------------------------------------------
+void Streaming::TileUpdateManagerBase::SetFeedbackMode(SamplerFeedbackMode in_mode)
+{
+    ASSERT(!GetWithinFrame());
+
+    // stop the feedback processing thread, which reads resolved feedback in the current format. restarted by BeginFrame()
+    Finish();
+
+    m_feedbackMode = in_mode;
+    for (auto p : m_streamingResources)
+    {
+        p->SetFeedbackMode(m_device.Get(), in_mode);
+    }
+}
+
+//-----------------------------------------------------------------------------
+// get a decode target from the pool for this batch, creating it if necessary
+//-----------------------------------------------------------------------------
+ID3D12Resource* Streaming::TileUpdateManagerBase::GetMipRegionUsedDecodeTarget(const MipRegionUsedDecodeDesc& in_desc, UINT in_index)
+{
+    auto& pool = m_mipRegionUsedDecodeTargets[in_desc];
+    while (pool.size() <= in_index)
+    {
+        const auto textureDesc = CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R8_UINT,
+            in_desc.m_width, in_desc.m_height, 1, (UINT16)in_desc.m_mipCount);
+        const auto heapProperties = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
+
+        ComPtr<ID3D12Resource> decodeTarget;
+        ThrowIfFailed(m_device->CreateCommittedResource(
+            &heapProperties, D3D12_HEAP_FLAG_NONE, &textureDesc,
+            // between uses, decode targets rest in the copy source state
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+            nullptr, IID_PPV_ARGS(&decodeTarget)));
+
+        std::wstringstream name;
+        name << L"MipRegionUsedDecodeTarget " << in_desc.m_width << L"x" << in_desc.m_height << L"x" << in_desc.m_mipCount << L" [" << pool.size() << L"]";
+        decodeTarget->SetName(name.str().c_str());
+
+        pool.push_back(decodeTarget);
+    }
+    return pool[in_index].Get();
+}
+
+//-----------------------------------------------------------------------------
+// MIP_REGION_USED: decode & copy to readback buffers in batches, re-using a pool of shared decode targets
+// within a batch, each resource uses a distinct decode target; between batches the targets are re-used
+//-----------------------------------------------------------------------------
+void Streaming::TileUpdateManagerBase::ResolveFeedbackMipRegionUsed(ID3D12GraphicsCommandList1* out_pCmdList)
+{
+    const UINT numResources = (UINT)m_feedbackReadbacks.size();
+    const UINT numBatches = (numResources + m_mipRegionUsedBatchSize - 1) / m_mipRegionUsedBatchSize;
+
+    std::vector<ID3D12Resource*> decodeTargets;
+    std::vector<D3D12_RESOURCE_BARRIER> decodeBarriers;
+    std::map<MipRegionUsedDecodeDesc, UINT> numUsed; // number of decode targets of each size used in the current batch
+
+    for (UINT batch = 0; batch < numBatches; batch++)
+    {
+        const UINT first = batch * m_mipRegionUsedBatchSize;
+        const UINT count = std::min(m_mipRegionUsedBatchSize, numResources - first);
+        const bool timed = batch < m_maxTimedFeedbackBatches;
+
+        // assign a decode target to each resource in this batch
+        decodeTargets.resize(count);
+        decodeBarriers.resize(count);
+        numUsed.clear();
+        for (UINT i = 0; i < count; i++)
+        {
+            const auto& desc = m_feedbackReadbacks[first + i].m_pStreamingResource->GetMipRegionUsedDecodeDesc();
+            decodeTargets[i] = GetMipRegionUsedDecodeTarget(desc, numUsed[desc]++);
+            decodeBarriers[i] = CD3DX12_RESOURCE_BARRIER::Transition(decodeTargets[i],
+                D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RESOLVE_DEST);
+        }
+
+        // decode
+        {
+            PIXScopedEvent(out_pCmdList, PixColor::Feedback, "SFS: Resolve Sampler Feedback (Mip Region Used, batch %u: %u resources)", batch, count);
+            if (timed) { m_gpuTimerFeedback.BeginTimer(out_pCmdList, GetResolveTimerIndex(batch)); }
+
+            // first batch: transition all feedback maps UAV->RESOLVE_SOURCE
+            if (0 == batch)
+            {
+                out_pCmdList->ResourceBarrier((UINT)m_barrierUavToResolveSrc.size(), m_barrierUavToResolveSrc.data());
+            }
+
+            out_pCmdList->ResourceBarrier(count, decodeBarriers.data());
+            for (UINT i = 0; i < count; i++)
+            {
+                m_feedbackReadbacks[first + i].m_pStreamingResource->ResolveFeedbackMipRegionUsed(out_pCmdList, decodeTargets[i]);
+            }
+            for (auto& b : decodeBarriers) { std::swap(b.Transition.StateBefore, b.Transition.StateAfter); }
+            out_pCmdList->ResourceBarrier(count, decodeBarriers.data());
+
+            // last batch: all feedback maps have been decoded, transition RESOLVE_SOURCE->UAV
+            if ((numBatches - 1) == batch)
+            {
+                out_pCmdList->ResourceBarrier((UINT)m_barrierResolveSrcToUav.size(), m_barrierResolveSrcToUav.data());
+            }
+
+            if (timed) { m_gpuTimerFeedback.EndTimer(out_pCmdList, GetResolveTimerIndex(batch)); }
+        }
+
+        // copy each resource's per-mip region grids to its cpu-readable buffer
+        {
+            PIXScopedEvent(out_pCmdList, PixColor::Feedback, "SFS: Readback Sampler Feedback (Mip Region Used, batch %u)", batch);
+            if (timed) { m_gpuTimerFeedback.BeginTimer(out_pCmdList, GetReadbackTimerIndex(batch)); }
+            for (UINT i = 0; i < count; i++)
+            {
+                m_feedbackReadbacks[first + i].m_pStreamingResource->ReadbackFeedbackMipRegionUsed(out_pCmdList, decodeTargets[i]);
+            }
+            if (timed) { m_gpuTimerFeedback.EndTimer(out_pCmdList, GetReadbackTimerIndex(batch)); }
+        }
+    }
+
+    m_barrierUavToResolveSrc.clear();
+    m_barrierResolveSrcToUav.clear();
+
+    // record empty intervals for untimed batch slots
+    for (UINT batch = std::min(numBatches, m_maxTimedFeedbackBatches); batch < m_maxTimedFeedbackBatches; batch++)
+    {
+        m_gpuTimerFeedback.BeginTimer(out_pCmdList, GetResolveTimerIndex(batch));
+        m_gpuTimerFeedback.EndTimer(out_pCmdList, GetResolveTimerIndex(batch));
+        m_gpuTimerFeedback.BeginTimer(out_pCmdList, GetReadbackTimerIndex(batch));
+        m_gpuTimerFeedback.EndTimer(out_pCmdList, GetReadbackTimerIndex(batch));
+    }
+}
 UINT Streaming::TileUpdateManagerBase::GetTotalNumUploads() const { return m_dataUploader.GetTotalNumUploads(); }
 UINT Streaming::TileUpdateManagerBase::GetTotalNumEvictions() const { return m_dataUploader.GetTotalNumEvictions(); }
 UINT Streaming::TileUpdateManagerBase::GetTotalNumSubmits() const { return m_numTotalSubmits; }
@@ -210,6 +369,7 @@ void Streaming::TileUpdateManagerBase::BeginFrame(ID3D12DescriptorHeap* in_pDesc
     // QueueFeedback() records feedback clears into the "before" command list while the scene is drawn.
     // group them under one GPU event, which is closed in EndFrame()
     PIXBeginEvent(GetCommandList(CommandListName::Before), PixColor::Feedback, "SFS: Clear Sampler Feedback");
+    m_gpuTimerFeedback.BeginTimer(GetCommandList(CommandListName::Before), GetClearTimerIndex());
 
     // capture cpu time spent processing feedback
     {
@@ -231,7 +391,8 @@ TileUpdateManager::CommandLists Streaming::TileUpdateManagerBase::EndFrame()
 
     PIXScopedEvent(PixColor::Feedback, "SFS: EndFrame");
 
-    // close the feedback clear event opened in BeginFrame()
+    // close the feedback clear timer and event opened in BeginFrame()
+    m_gpuTimerFeedback.EndTimer(GetCommandList(CommandListName::Before), GetClearTimerIndex());
     PIXEndEvent(GetCommandList(CommandListName::Before));
 
     // transition packed mips if necessary
@@ -307,43 +468,68 @@ TileUpdateManager::CommandLists Streaming::TileUpdateManagerBase::EndFrame()
     //------------------------------------------------------------------
     {
         auto pCommandList = GetCommandList(CommandListName::After);
+        const UINT numFeedbackResources = (UINT)m_feedbackReadbacks.size();
 
-        if (m_feedbackReadbacks.size())
+        if (SamplerFeedbackMode::MipRegionUsed == m_feedbackMode)
         {
-            PIXScopedEvent(pCommandList, PixColor::Feedback, "SFS: Resolve Sampler Feedback (%u resources)", (UINT)m_feedbackReadbacks.size());
-            m_gpuTimerResolve.BeginTimer(pCommandList, m_renderFrameIndex);
-
-            // transition all feedback resources UAV->RESOLVE_SOURCE
-            // also transition the (non-opaque) resolved resources COPY_SOURCE->RESOLVE_DEST
-            pCommandList->ResourceBarrier((UINT)m_barrierUavToResolveSrc.size(), m_barrierUavToResolveSrc.data());
-            m_barrierUavToResolveSrc.clear();
-
-            // do the feedback resolves
-            for (auto& t : m_feedbackReadbacks)
+            ResolveFeedbackMipRegionUsed(pCommandList);
+        }
+        else
+        {
+            // timers are always written, even with no feedback queued, so every query this frame resolves has valid data
             {
-                t.m_pStreamingResource->ResolveFeedback(pCommandList);
+                PIXScopedEvent(pCommandList, PixColor::Feedback, "SFS: Resolve Sampler Feedback (%u resources)", numFeedbackResources);
+                m_gpuTimerFeedback.BeginTimer(pCommandList, GetResolveTimerIndex(0));
+
+                if (numFeedbackResources)
+                {
+                    // transition all feedback resources UAV->RESOLVE_SOURCE
+                    // also transition the (non-opaque) resolved resources COPY_SOURCE->RESOLVE_DEST
+                    pCommandList->ResourceBarrier((UINT)m_barrierUavToResolveSrc.size(), m_barrierUavToResolveSrc.data());
+                    m_barrierUavToResolveSrc.clear();
+
+                    // do the feedback resolves
+                    for (auto& t : m_feedbackReadbacks)
+                    {
+                        t.m_pStreamingResource->ResolveFeedback(pCommandList);
+                    }
+
+                    // transition all feedback resources RESOLVE_SOURCE->UAV
+                    // also transition the (non-opaque) resolved resources RESOLVE_DEST->COPY_SOURCE
+                    pCommandList->ResourceBarrier((UINT)m_barrierResolveSrcToUav.size(), m_barrierResolveSrcToUav.data());
+                    m_barrierResolveSrcToUav.clear();
+                }
+
+                m_gpuTimerFeedback.EndTimer(pCommandList, GetResolveTimerIndex(0));
             }
 
-            // transition all feedback resources RESOLVE_SOURCE->UAV
-            // also transition the (non-opaque) resolved resources RESOLVE_DEST->COPY_SOURCE
-            pCommandList->ResourceBarrier((UINT)m_barrierResolveSrcToUav.size(), m_barrierResolveSrcToUav.data());
-            m_barrierResolveSrcToUav.clear();
-
-            m_gpuTimerResolve.EndTimer(pCommandList, m_renderFrameIndex);
-#if RESOLVE_TO_TEXTURE
-            // copy readable feedback buffers to cpu
+            // copy readable feedback buffers to cpu (only necessary when resolving to texture)
             {
                 PIXScopedEvent(pCommandList, PixColor::Feedback, "SFS: Readback Sampler Feedback");
+                m_gpuTimerFeedback.BeginTimer(pCommandList, GetReadbackTimerIndex(0));
+#if RESOLVE_TO_TEXTURE
                 for (auto& t : m_feedbackReadbacks)
                 {
                     t.m_pStreamingResource->ReadbackFeedback(pCommandList);
                 }
-            }
 #endif
-            m_feedbackReadbacks.clear();
+                m_gpuTimerFeedback.EndTimer(pCommandList, GetReadbackTimerIndex(0));
+            }
 
-            m_gpuTimerResolve.ResolveTimer(pCommandList, m_renderFrameIndex);
+            // min mip only uses the first batch timer. record empty intervals for the rest
+            for (UINT batch = 1; batch < m_maxTimedFeedbackBatches; batch++)
+            {
+                m_gpuTimerFeedback.BeginTimer(pCommandList, GetResolveTimerIndex(batch));
+                m_gpuTimerFeedback.EndTimer(pCommandList, GetResolveTimerIndex(batch));
+                m_gpuTimerFeedback.BeginTimer(pCommandList, GetReadbackTimerIndex(batch));
+                m_gpuTimerFeedback.EndTimer(pCommandList, GetReadbackTimerIndex(batch));
+            }
         }
+        m_feedbackReadbacks.clear();
+
+        // copy this frame's timestamps to the readback buffer, and read the results written the last time this frame index was used
+        // (that frame has completed, because the application waits on its fence before reusing the swap buffer)
+        m_gpuTimerFeedback.ResolveTimers(pCommandList, GetClearTimerIndex(), m_numFeedbackTimersPerFrame);
 
         pCommandList->Close();
     }

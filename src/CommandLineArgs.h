@@ -43,6 +43,7 @@ struct CommandLineArgs
     std::wstring m_adapterDescription;  // e.g. "intel", will pick the GPU with this substring in the adapter description (not case sensitive)
 
     bool m_useDirectStorage{ true };
+    bool m_feedbackMipRegionUsed{ false }; // sampler feedback format: false = MIN_MIP_OPAQUE, true = MIP_REGION_USED_OPAQUE
     UINT m_stagingSizeMB{ 128 };         // size of the staging buffer for DirectStorage or reference streaming code
 
     std::wstring m_terrainTexture;

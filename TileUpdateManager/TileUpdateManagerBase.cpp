@@ -37,7 +37,7 @@
 //=============================================================================
 Streaming::TileUpdateManagerBase::TileUpdateManagerBase(const TileUpdateManagerDesc& in_desc, ID3D12Device8* in_pDevice) :// required for constructor
 m_numSwapBuffers(in_desc.m_swapChainBufferCount)
-, m_gpuTimerResolve(in_pDevice, in_desc.m_swapChainBufferCount, D3D12GpuTimer::TimerType::Direct)
+, m_gpuTimerFeedback(in_pDevice, in_desc.m_swapChainBufferCount * m_numFeedbackTimersPerFrame, D3D12GpuTimer::TimerType::Direct)
 , m_renderFrameIndex(0)
 , m_directCommandQueue(in_desc.m_pDirectCommandQueue)
 , m_device(in_pDevice)
@@ -78,6 +78,9 @@ m_numSwapBuffers(in_desc.m_swapChainBufferCount)
     m_frameFenceValue++;
 
     UseDirectStorage(in_desc.m_useDirectStorage);
+
+    // there are no streaming resources yet, so this only records the mode
+    m_feedbackMode = in_desc.m_feedbackMode;
 }
 
 Streaming::TileUpdateManagerBase::~TileUpdateManagerBase()

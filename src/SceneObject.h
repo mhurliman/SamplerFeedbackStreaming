@@ -61,6 +61,7 @@ namespace SceneObjects
         DirectX::XMMATRIX m_projection;
         DirectX::XMMATRIX m_view;
         DirectX::XMMATRIX m_viewInverse;
+        bool m_feedbackMipRegionUsed{ false }; // draw feedback objects with the MIP_REGION_USED feedback pixel shader
     };
 
     class BaseObject
@@ -136,7 +137,7 @@ namespace SceneObjects
         StreamingResource* m_pStreamingResource{ nullptr };
 
         void CreatePipelineState(
-            const wchar_t* in_ps, const wchar_t* in_psFB, const wchar_t* in_vs,
+            const wchar_t* in_ps, const wchar_t* in_psFB, const wchar_t* in_psFBMipRegionUsed, const wchar_t* in_vs,
             ID3D12Device* in_pDevice, UINT in_sampleCount,
             const D3D12_RASTERIZER_DESC& in_rasterizerDesc,
             const D3D12_DEPTH_STENCIL_DESC& in_depthStencilDesc);
@@ -149,10 +150,11 @@ namespace SceneObjects
         }
 
         // pipeline state with pixel shader that calls WriteSamplerFeedback()
-        void SetRootSigPsoFB(ID3D12GraphicsCommandList1* in_pCommandList)
+        // the shader's FeedbackTexture2D type must match the feedback map format (SamplerFeedbackMode)
+        void SetRootSigPsoFB(ID3D12GraphicsCommandList1* in_pCommandList, bool in_mipRegionUsed)
         {
             in_pCommandList->SetGraphicsRootSignature(m_rootSignatureFB.Get());
-            in_pCommandList->SetPipelineState(m_pipelineStateFB.Get());
+            in_pCommandList->SetPipelineState(in_mipRegionUsed ? m_pipelineStateFBMipRegionUsed.Get() : m_pipelineStateFB.Get());
         }
 
         ID3D12Device* GetDevice();
@@ -175,6 +177,7 @@ namespace SceneObjects
 
         ComPtr<ID3D12RootSignature> m_rootSignatureFB;
         ComPtr<ID3D12PipelineState> m_pipelineStateFB;
+        ComPtr<ID3D12PipelineState> m_pipelineStateFBMipRegionUsed;
 
         //-----------------------------------
         // tile memory management

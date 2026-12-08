@@ -47,6 +47,7 @@ Draw loop:
 #include <vector>
 #include <memory>
 #include <thread>
+#include <map>
 
 #include "SamplerFeedbackStreaming.h"
 #include "D3D12GpuTimer.h"
@@ -84,6 +85,9 @@ namespace Streaming
         virtual void UseDirectStorage(bool in_useDS) override;
         virtual bool GetWithinFrame() const  override { return m_withinFrame; }
         virtual float GetGpuTime() const override;
+        virtual GpuFeedbackTimes GetGpuFeedbackTimes() const override;
+        virtual void SetFeedbackMode(SamplerFeedbackMode in_mode) override;
+        virtual SamplerFeedbackMode GetFeedbackMode() const override { return m_feedbackMode; }
         virtual void SetVisualizationMode(UINT in_mode) override;
         virtual void CaptureTraceFile(bool in_captureTrace) override;
         virtual float GetGpuStreamingTime() const override;
@@ -176,7 +180,32 @@ namespace Streaming
 
         UINT m_renderFrameIndex{ 0 };
 
-        D3D12GpuTimer m_gpuTimerResolve; // time for feedback resolve
+        //--------------------------------------------
+        // MIP_REGION_USED feedback
+        //--------------------------------------------
+        SamplerFeedbackMode m_feedbackMode{ SamplerFeedbackMode::MinMip };
+
+        // decode targets are large (they need the paired texture's full mip chain) but are only needed until the decoded
+        // data is copied to per-resource readback buffers. so, share a pool of them, and decode/copy in batches.
+        static constexpr UINT m_mipRegionUsedBatchSize = 32;
+        std::map<MipRegionUsedDecodeDesc, std::vector<ComPtr<ID3D12Resource>>> m_mipRegionUsedDecodeTargets;
+        ID3D12Resource* GetMipRegionUsedDecodeTarget(const MipRegionUsedDecodeDesc& in_desc, UINT in_index);
+        void ResolveFeedbackMipRegionUsed(ID3D12GraphicsCommandList1* out_pCmdList);
+
+        //--------------------------------------------
+        // gpu timers for feedback work: one set per swap buffer
+        // resolve and readback have a timer per batch (MIP_REGION_USED alternates resolve and readback per batch)
+        // min mip uses batch 0. unused batch timers record empty intervals so every timer resolves valid data.
+        // MIP_REGION_USED batches beyond m_maxTimedFeedbackBatches are not timed.
+        //--------------------------------------------
+        static constexpr UINT m_maxTimedFeedbackBatches = 16;
+        static constexpr UINT m_numFeedbackTimersPerFrame = 1 + (2 * m_maxTimedFeedbackBatches); // clear + resolve[] + readback[]
+        D3D12GpuTimer m_gpuTimerFeedback;
+        UINT GetClearTimerIndex() const { return m_renderFrameIndex * m_numFeedbackTimersPerFrame; }
+        UINT GetResolveTimerIndex(UINT in_batch) const { return GetClearTimerIndex() + 1 + in_batch; }
+        UINT GetReadbackTimerIndex(UINT in_batch) const { return GetResolveTimerIndex(m_maxTimedFeedbackBatches) + in_batch; }
+        float GetFeedbackTime(UINT in_index) const { return std::max(0.f, m_gpuTimerFeedback.GetTimes()[in_index].first); }
+        float GetFeedbackTimeSum(UINT in_firstIndex) const; // sum over all batches
 
         RawCpuTimer m_cpuTimer;
         std::atomic<INT64> m_processFeedbackTime{ 0 }; // sum of cpu timer times since start

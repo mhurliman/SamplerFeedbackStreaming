@@ -68,45 +68,53 @@ Streaming::InternalResources::InternalResources(
         in_pDevice->GetResourceTiling(GetTiledResource(), &m_numTilesTotal, &m_packedMipInfo, &m_tileShape, &subresourceCount, 0, &m_tiling[0]);
     }
 
-    // create the feedback map
-    // the dimensions of the feedback map must match the size of the streaming texture
-    {
-        auto desc = m_tiledResource->GetDesc();
-        D3D12_RESOURCE_DESC1 sfbDesc = CD3DX12_RESOURCE_DESC1::Tex2D(
-            DXGI_FORMAT_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE,
-            desc.Width, desc.Height, desc.DepthOrArraySize, desc.MipLevels);
-        sfbDesc.SamplerFeedbackMipRegion = D3D12_MIP_REGION{
-            GetTileTexelWidth(), GetTileTexelHeight(), 1 };
-
-        // the feedback texture must be in the unordered state to be written, then transitioned to RESOLVE_SOURCE
-        sfbDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-
-        const auto heapProperties = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
-        ThrowIfFailed(in_pDevice->CreateCommittedResource2(
-            &heapProperties, D3D12_HEAP_FLAG_NONE,
-            &sfbDesc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            nullptr, // not a render target, so optimized clear value illegal. That's ok, clear value is ignored on feedback maps
-            nullptr, IID_PPV_ARGS(&m_feedbackResource)));
-        m_feedbackResource->SetName(L"m_feedbackResource");
-    }
-
     // CPU heap used for ClearUnorderedAccessView on feedback map
     {
         D3D12_DESCRIPTOR_HEAP_DESC desc = {};
         desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        desc.NumDescriptors = 1; // only need the one for the single feedback map
+        desc.NumDescriptors = 2; // one per SamplerFeedbackMode: min mip, mip region used
         desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
         ThrowIfFailed(in_pDevice->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&m_clearUavHeap)));
         m_clearUavHeap->SetName(L"m_clearUavHeap");
+        m_clearUavDescriptorSize = in_pDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     }
 
-    // now that both feedback map and paired texture have been created,
-    // can create the sampler feedback view
+    // create the min mip feedback map (the default)
+    m_feedbackResource = CreateFeedbackMap(in_pDevice, DXGI_FORMAT_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE,
+        CD3DX12_CPU_DESCRIPTOR_HANDLE(m_clearUavHeap->GetCPUDescriptorHandleForHeapStart(), (INT)SamplerFeedbackMode::MinMip, m_clearUavDescriptorSize));
+    m_feedbackResource->SetName(L"m_feedbackResource");
+
+    m_numReadbackBuffers = in_swapChainBufferCount;
+
+    // describe mip region used decode target & readback layout. resources are created on first use.
     {
-        in_pDevice->CreateSamplerFeedbackUnorderedAccessView(
-            m_tiledResource.Get(),
-            m_feedbackResource.Get(),
-            m_clearUavHeap->GetCPUDescriptorHandleForHeapStart());
+        // decode target mip s must hold the region grid of mip s: at least ceil(width_s / regionWidth) wide.
+        // a power-of-two top level guarantees that for every mip: (pow2 >> s) >= ceil(NumTilesWidth / 2^s)
+        auto NextPow2 = [](UINT v) { UINT p = 1; while (p < v) { p <<= 1; } return p; };
+        const UINT mipCount = m_tiledResource->GetDesc().MipLevels;
+        UINT width = NextPow2(GetNumTilesWidth());
+        UINT height = NextPow2(GetNumTilesHeight());
+        // the decode target must have the paired texture's mip count, which requires max(width, height) >= 2^(mipCount-1)
+        while (std::max(width, height) < (1u << (mipCount - 1))) { width <<= 1; }
+        m_mipRegionUsedDecodeDesc = MipRegionUsedDecodeDesc{ width, height, mipCount };
+
+        // readback buffer holds the region grid of each standard mip (packed mips are not streamed)
+        UINT64 offset = 0;
+        m_mipRegionUsedLayout.resize(m_packedMipInfo.NumStandardMips);
+        for (UINT s = 0; s < m_packedMipInfo.NumStandardMips; s++)
+        {
+            const UINT w = m_tiling[s].WidthInTiles;
+            const UINT h = m_tiling[s].HeightInTiles;
+            ASSERT((w <= std::max(1u, width >> s)) && (h <= std::max(1u, height >> s)));
+
+            auto& layout = m_mipRegionUsedLayout[s];
+            layout.Offset = offset;
+            layout.Footprint = { DXGI_FORMAT_R8_UINT, w, h, 1,
+                (w + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) & ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) };
+
+            offset += UINT64(layout.Footprint.RowPitch) * h;
+            offset = (offset + D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1) & ~UINT64(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1);
+        }
     }
 
 #if RESOLVE_TO_TEXTURE
@@ -162,21 +170,150 @@ Streaming::InternalResources::InternalResources(
 }
 
 //-----------------------------------------------------------------------------
+// create a feedback map paired with the reserved resource, with mip region = tile size
+// also create its UAV in the CPU-only clear heap
+//-----------------------------------------------------------------------------
+Streaming::ComPtr<ID3D12Resource2> Streaming::InternalResources::CreateFeedbackMap(ID3D12Device8* in_pDevice,
+    DXGI_FORMAT in_format, D3D12_CPU_DESCRIPTOR_HANDLE in_uavDescriptor)
+{
+    ComPtr<ID3D12Resource2> feedbackResource;
+
+    // the dimensions of the feedback map must match the size of the streaming texture
+    // for MIP_REGION_USED, the feedback map also has the paired texture's mip count; the mip region applies to every mip
+    auto desc = m_tiledResource->GetDesc();
+    D3D12_RESOURCE_DESC1 sfbDesc = CD3DX12_RESOURCE_DESC1::Tex2D(
+        in_format,
+        desc.Width, desc.Height, desc.DepthOrArraySize, desc.MipLevels);
+    sfbDesc.SamplerFeedbackMipRegion = D3D12_MIP_REGION{
+        GetTileTexelWidth(), GetTileTexelHeight(), 1 };
+
+    // the feedback texture must be in the unordered state to be written, then transitioned to RESOLVE_SOURCE
+    sfbDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+    const auto heapProperties = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
+    ThrowIfFailed(in_pDevice->CreateCommittedResource2(
+        &heapProperties, D3D12_HEAP_FLAG_NONE,
+        &sfbDesc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        nullptr, // not a render target, so optimized clear value illegal. That's ok, clear value is ignored on feedback maps
+        nullptr, IID_PPV_ARGS(&feedbackResource)));
+
+    // now that both feedback map and paired texture have been created,
+    // can create the sampler feedback view
+    in_pDevice->CreateSamplerFeedbackUnorderedAccessView(
+        m_tiledResource.Get(),
+        feedbackResource.Get(),
+        in_uavDescriptor);
+
+    return feedbackResource;
+}
+
+//-----------------------------------------------------------------------------
+// MIP_REGION_USED feedback map and cpu-readable buffers sized for each mip's region grid
+//-----------------------------------------------------------------------------
+void Streaming::InternalResources::CreateMipRegionUsedResources(ID3D12Device8* in_pDevice)
+{
+    m_feedbackResourceMipRegionUsed = CreateFeedbackMap(in_pDevice, DXGI_FORMAT_SAMPLER_FEEDBACK_MIP_REGION_USED_OPAQUE,
+        CD3DX12_CPU_DESCRIPTOR_HANDLE(m_clearUavHeap->GetCPUDescriptorHandleForHeapStart(), (INT)SamplerFeedbackMode::MipRegionUsed, m_clearUavDescriptorSize));
+    m_feedbackResourceMipRegionUsed->SetName(L"m_feedbackResourceMipRegionUsed");
+
+    UINT64 bufferSize = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+    if (m_mipRegionUsedLayout.size())
+    {
+        const auto& last = m_mipRegionUsedLayout.back();
+        bufferSize = last.Offset + UINT64(last.Footprint.RowPitch) * last.Footprint.Height;
+    }
+
+    const auto rd = CD3DX12_RESOURCE_DESC::Buffer(bufferSize);
+    const auto heapProperties = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_READBACK);
+    m_resolvedReadbackMipRegionUsed.resize(m_numReadbackBuffers);
+    for (auto& b : m_resolvedReadbackMipRegionUsed)
+    {
+        ThrowIfFailed(in_pDevice->CreateCommittedResource(
+            &heapProperties, D3D12_HEAP_FLAG_NONE, &rd,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            nullptr, IID_PPV_ARGS(&b)));
+        b->SetName(L"m_resolvedReadbackMipRegionUsed");
+    }
+}
+
+//-----------------------------------------------------------------------------
+//-----------------------------------------------------------------------------
+void Streaming::InternalResources::SetFeedbackMode(ID3D12Device8* in_pDevice, SamplerFeedbackMode in_mode)
+{
+    if ((SamplerFeedbackMode::MipRegionUsed == in_mode) && (nullptr == m_feedbackResourceMipRegionUsed))
+    {
+        CreateMipRegionUsedResources(in_pDevice);
+    }
+    m_feedbackMode = in_mode;
+}
+
+ID3D12Resource* Streaming::InternalResources::GetOpaqueFeedback() const
+{
+    if (SamplerFeedbackMode::MipRegionUsed == m_feedbackMode)
+    {
+        return m_feedbackResourceMipRegionUsed.Get();
+    }
+    return m_feedbackResource.Get();
+}
+
+D3D12_CPU_DESCRIPTOR_HANDLE Streaming::InternalResources::GetFeedbackUavDescriptor() const
+{
+    return CD3DX12_CPU_DESCRIPTOR_HANDLE(m_clearUavHeap->GetCPUDescriptorHandleForHeapStart(), (INT)m_feedbackMode, m_clearUavDescriptorSize);
+}
+
+//-----------------------------------------------------------------------------
 //-----------------------------------------------------------------------------
 void Streaming::InternalResources::ClearFeedback(
     ID3D12GraphicsCommandList* out_pCmdList,
     const D3D12_GPU_DESCRIPTOR_HANDLE in_gpuDescriptor)
 {
     // CPU descriptor corresponding to separate CPU heap /not/ bound to command list
-    D3D12_CPU_DESCRIPTOR_HANDLE secondHeapCPU = m_clearUavHeap->GetCPUDescriptorHandleForHeapStart();
+    D3D12_CPU_DESCRIPTOR_HANDLE secondHeapCPU = GetFeedbackUavDescriptor();
 
     // note clear value is ignored when clearing feedback maps
     UINT clearValue[4]{};
     out_pCmdList->ClearUnorderedAccessViewUint(
         in_gpuDescriptor,
         secondHeapCPU,
-        m_feedbackResource.Get(),
+        GetOpaqueFeedback(),
         clearValue, 0, nullptr);
+}
+
+//-----------------------------------------------------------------------------
+// decode every mip of the MIP_REGION_USED feedback map into the R8_UINT decode target
+// each decoded texel is 0xFF if that region of that mip was sampled, 0 otherwise
+//-----------------------------------------------------------------------------
+void Streaming::InternalResources::ResolveFeedbackMipRegionUsed(ID3D12GraphicsCommandList1* out_pCmdList, ID3D12Resource* in_pDecodeTarget)
+{
+    out_pCmdList->ResolveSubresourceRegion(
+        in_pDecodeTarget,
+        UINT_MAX,            // UINT_MAX source & dest: decode all subresources at once
+        0, 0,
+        m_feedbackResourceMipRegionUsed.Get(),
+        UINT_MAX,
+        nullptr,
+        DXGI_FORMAT_R8_UINT, // decode format must be R8_UINT
+        D3D12_RESOLVE_MODE_DECODE_SAMPLER_FEEDBACK
+    );
+}
+
+//-----------------------------------------------------------------------------
+// copy the used portion (region grid) of each standard mip of the decode target to the cpu-readable buffer
+//-----------------------------------------------------------------------------
+void Streaming::InternalResources::ReadbackFeedbackMipRegionUsed(ID3D12GraphicsCommandList* out_pCmdList, ID3D12Resource* in_pDecodeTarget, UINT in_index)
+{
+    ID3D12Resource* pResolvedReadback = m_resolvedReadbackMipRegionUsed[in_index].Get();
+
+    for (UINT s = 0; s < (UINT)m_mipRegionUsedLayout.size(); s++)
+    {
+        const auto& layout = m_mipRegionUsedLayout[s];
+        const D3D12_BOX srcBox{ 0, 0, 0, layout.Footprint.Width, layout.Footprint.Height, 1 };
+
+        D3D12_TEXTURE_COPY_LOCATION srcLocation = CD3DX12_TEXTURE_COPY_LOCATION(in_pDecodeTarget, s);
+        D3D12_TEXTURE_COPY_LOCATION dstLocation = CD3DX12_TEXTURE_COPY_LOCATION(pResolvedReadback, layout);
+
+        out_pCmdList->CopyTextureRegion(&dstLocation, 0, 0, 0, &srcLocation, &srcBox);
+    }
 }
 
 //-----------------------------------------------------------------------------
@@ -195,7 +332,7 @@ void Streaming::InternalResources::ResolveFeedback(ID3D12GraphicsCommandList1 * 
     // resolve the min mip map
     // can resolve directly to a host readable buffer
     out_pCmdList->ResolveSubresourceRegion(
-        resolveDest,
+        resolveI Dest,
         0,                   // decode target only has 1 layer (or is a buffer)
         0, 0,
         m_feedbackResource.Get(),

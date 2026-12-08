@@ -164,6 +164,9 @@
     <FxCompile Include="shaders\skyPS-FB.hlsl">
       <Filter>shaders</Filter>
     </FxCompile>
+    <FxCompile Include="shaders\skyPS-FB-MRU.hlsl">
+      <Filter>shaders</Filter>
+    </FxCompile>
     <FxCompile Include="shaders\skyVS.hlsl">
       <Filter>shaders</Filter>
     </FxCompile>
@@ -171,6 +174,9 @@
       <Filter>shaders</Filter>
     </FxCompile>
     <FxCompile Include="shaders\terrainPS-FB.hlsl">
+      <Filter>shaders</Filter>
+    </FxCompile>
+    <FxCompile Include="shaders\terrainPS-FB-MRU.hlsl">
       <Filter>shaders</Filter>
     </FxCompile>
     <FxCompile Include="shaders\terrainVS.hlsl">

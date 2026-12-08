@@ -683,6 +683,7 @@ void Scene::StartStreamingLibrary()
     tumDesc.m_addAliasingBarriers = m_args.m_addAliasingBarriers;
     tumDesc.m_minNumUploadRequests = m_args.m_minNumUploadRequests;
     tumDesc.m_useDirectStorage = m_args.m_useDirectStorage;
+    tumDesc.m_feedbackMode = m_args.m_feedbackMipRegionUsed ? SamplerFeedbackMode::MipRegionUsed : SamplerFeedbackMode::MinMip;
     tumDesc.m_threadPriority = (TileUpdateManagerDesc::ThreadPriority)m_args.m_threadPriority;
 
     m_pTileUpdateManager = TileUpdateManager::Create(tumDesc);
@@ -1169,6 +1170,7 @@ void Scene::DrawObjects()
     drawParams.m_projection = m_projection;
     drawParams.m_view = m_viewMatrix;
     drawParams.m_viewInverse = m_viewMatrixInverse;
+    drawParams.m_feedbackMipRegionUsed = (SamplerFeedbackMode::MipRegionUsed == m_pTileUpdateManager->GetFeedbackMode());
 
     const D3D12_GPU_DESCRIPTOR_HANDLE srvBaseGPU = CD3DX12_GPU_DESCRIPTOR_HANDLE(m_srvHeap->GetGPUDescriptorHandleForHeapStart(), (UINT)DescriptorHeapOffsets::NumEntries, m_srvUavCbvDescriptorSize);
 
@@ -1599,8 +1601,12 @@ void Scene::DrawUI()
 
             // min mip feedback
 #if RESOLVE_TO_TEXTURE
-            windowPos.x -= (5 + windowSize.x);
-            m_pFeedbackViewer->Draw(m_commandList.Get(), windowPos, windowSize, m_viewport);
+            // the resolved min mip texture is only written with MIN_MIP feedback
+            if (SamplerFeedbackMode::MinMip == m_pTileUpdateManager->GetFeedbackMode())
+            {
+                windowPos.x -= (5 + windowSize.x);
+                m_pFeedbackViewer->Draw(m_commandList.Get(), windowPos, windowSize, m_viewport);
+            }
 #endif
         }
     }
@@ -1632,6 +1638,12 @@ void Scene::DrawUI()
         Gui::DrawParams guiDrawParams;
         guiDrawParams.m_gpuDrawTime = gpuDrawTime;
         guiDrawParams.m_gpuFeedbackTime = m_gpuProcessFeedbackTime;
+        {
+            const auto feedbackTimes = m_pTileUpdateManager->GetGpuFeedbackTimes();
+            guiDrawParams.m_gpuFeedbackClearTime = feedbackTimes.m_clear;
+            guiDrawParams.m_gpuFeedbackResolveTime = feedbackTimes.m_resolve;
+            guiDrawParams.m_gpuFeedbackReadbackTime = feedbackTimes.m_readback;
+        }
         {
             // pass in raw cpu frame time and raw # uploads. GUI will keep a running average of bandwidth
             auto a = m_renderThreadTimes.GetLatest();
@@ -1695,6 +1707,33 @@ void Scene::HandleUiToggleFrustum()
 }
 
 //-------------------------------------------------------------------------
+// switch between MIN_MIP and MIP_REGION_USED sampler feedback
+//-------------------------------------------------------------------------
+void Scene::ApplyFeedbackMode()
+{
+    const SamplerFeedbackMode mode = m_args.m_feedbackMipRegionUsed ? SamplerFeedbackMode::MipRegionUsed : SamplerFeedbackMode::MinMip;
+    if (mode == m_pTileUpdateManager->GetFeedbackMode())
+    {
+        return;
+    }
+
+    // in-flight frames reference the current feedback maps and the descriptors pointing at them
+    WaitForGpu();
+
+    m_pTileUpdateManager->SetFeedbackMode(mode);
+
+    // each object's feedback UAV descriptor must now refer to the feedback map for the new mode
+    // (object i's descriptors are at the same location used by DrawObjects())
+    for (UINT i = 0; i < (UINT)m_objects.size(); i++)
+    {
+        const UINT heapOffset = (UINT)DescriptorHeapOffsets::NumEntries +
+            (i * (UINT)SceneObjects::Descriptors::NumEntries) + (UINT)SceneObjects::Descriptors::HeapOffsetFeedback;
+        const CD3DX12_CPU_DESCRIPTOR_HANDLE feedbackHandle(m_srvHeap->GetCPUDescriptorHandleForHeapStart(), heapOffset, m_srvUavCbvDescriptorSize);
+        m_objects[i]->GetStreamingResource()->CreateFeedbackView(m_device.Get(), feedbackHandle);
+    }
+}
+
+//-------------------------------------------------------------------------
 //-------------------------------------------------------------------------
 void Scene::SwapCameraForDemo(bool in_capture)
 {
@@ -1720,6 +1759,10 @@ void Scene::HandleUIchanges()
         if (m_uiButtonChanges.m_directStorageToggle)
         {
             m_pTileUpdateManager->UseDirectStorage(m_args.m_useDirectStorage);
+        }
+        if (m_uiButtonChanges.m_feedbackModeToggle)
+        {
+            ApplyFeedbackMode();
         }
         if (m_uiButtonChanges.m_frustumToggle)
         {

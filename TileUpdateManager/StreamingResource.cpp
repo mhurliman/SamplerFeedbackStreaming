@@ -44,8 +44,9 @@ void Streaming::StreamingResourceBase::Destroy()
 //-----------------------------------------------------------------------------
 void Streaming::StreamingResourceBase::CreateFeedbackView(ID3D12Device* in_pDevice, D3D12_CPU_DESCRIPTOR_HANDLE in_descriptorHandle)
 {
+    // view of the feedback map for the active SamplerFeedbackMode
     in_pDevice->CopyDescriptorsSimple(1, in_descriptorHandle,
-        m_resources->GetClearUavHeap()->GetCPUDescriptorHandleForHeapStart(),
+        m_resources->GetFeedbackUavDescriptor(),
         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 }
 

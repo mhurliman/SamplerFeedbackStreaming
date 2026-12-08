@@ -50,6 +50,20 @@ Draw loop:
 #define RESOLVE_TO_TEXTURE 1
 
 //==================================================
+// sampler feedback map format
+//   MinMip:        DXGI_FORMAT_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE. each region records the most detailed mip sampled.
+//   MipRegionUsed: DXGI_FORMAT_SAMPLER_FEEDBACK_MIP_REGION_USED_OPAQUE. each region of each mip records whether it was sampled.
+//                  may be faster to write on some hardware. costs more GPU memory and more CPU work to process.
+// pixel shaders writing feedback must declare the matching type:
+//   FeedbackTexture2D<SAMPLER_FEEDBACK_MIN_MIP> or FeedbackTexture2D<SAMPLER_FEEDBACK_MIP_REGION_USED>
+//==================================================
+enum class SamplerFeedbackMode
+{
+    MinMip,
+    MipRegionUsed
+};
+
+//==================================================
 // a streaming resource is associated with a single heap (in this implementation)
 // multiple streaming resources can use the same heap
 // TileUpdateManager is used to create these
@@ -143,6 +157,9 @@ struct TileUpdateManagerDesc
 
     // true: use Microsoft DirectStorage. false: use internal file streaming system
     bool m_useDirectStorage{ true };
+
+    // initial sampler feedback format. may be changed later with TileUpdateManager::SetFeedbackMode()
+    SamplerFeedbackMode m_feedbackMode{ SamplerFeedbackMode::MinMip };
 };
 
 //=============================================================================
@@ -203,6 +220,16 @@ struct TileUpdateManager
     virtual void UseDirectStorage(bool in_useDS) = 0;
 
     //--------------------------------------------
+    // choose the sampler feedback format (see SamplerFeedbackMode)
+    // call outside of BeginFrame()/EndFrame(), after the GPU has finished all work referencing feedback resources
+    // afterwards, the application must:
+    //   - call StreamingResource::CreateFeedbackView() again for every resource (the view refers to the active feedback map)
+    //   - draw with pixel shaders that declare the matching FeedbackTexture2D type
+    //--------------------------------------------
+    virtual void SetFeedbackMode(SamplerFeedbackMode in_mode) = 0;
+    virtual SamplerFeedbackMode GetFeedbackMode() const = 0;
+
+    //--------------------------------------------
     // are we between BeginFrame and EndFrame? useful for debugging
     //--------------------------------------------
     virtual bool GetWithinFrame() const = 0;
@@ -213,6 +240,22 @@ struct TileUpdateManager
     // to determine per-resolve time, divide this time by the number of QueueFeedback() calls during the frame
     //--------------------------------------------
     virtual float GetGpuTime() const = 0;
+
+    //--------------------------------------------
+    // GPU time (seconds) for each stage of sampler feedback work, measured with timestamp queries
+    //   m_clear:    clearing feedback resources (recorded by QueueFeedback(), executed before draw commands)
+    //   m_resolve:  resolving feedback resources (includes surrounding transition barriers). same as GetGpuTime()
+    //   m_readback: copying resolved feedback to cpu-readable buffers (MinMip: 0 unless RESOLVE_TO_TEXTURE)
+    // with SamplerFeedbackMode::MipRegionUsed, resolve and readback alternate in batches; each time is the sum over batches
+    // results are read back after the GPU completes, so they lag the current frame by the number of swap buffers
+    //--------------------------------------------
+    struct GpuFeedbackTimes
+    {
+        float m_clear{ 0 };
+        float m_resolve{ 0 };
+        float m_readback{ 0 };
+    };
+    virtual GpuFeedbackTimes GetGpuFeedbackTimes() const = 0;
 
     //--------------------------------------------
     // for visualization

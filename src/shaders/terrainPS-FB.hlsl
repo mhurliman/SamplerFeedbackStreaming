@@ -26,7 +26,12 @@
 
 #include "terrainPS.hlsl"
 
+// FEEDBACK_MIP_REGION_USED is defined by the -MRU variant of this shader, for SamplerFeedbackMode::MipRegionUsed
+#ifdef FEEDBACK_MIP_REGION_USED
+FeedbackTexture2D<SAMPLER_FEEDBACK_MIP_REGION_USED> g_feedback : register(u0);
+#else
 FeedbackTexture2D<SAMPLER_FEEDBACK_MIN_MIP> g_feedback : register(u0);
+#endif
 
 float4 psFB(VS_OUT input) : SV_TARGET0
 {

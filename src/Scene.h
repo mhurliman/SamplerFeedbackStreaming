@@ -259,6 +259,7 @@ private:
     void StartScene();
     void DrawUI();
     void HandleUiToggleFrustum();
+    void ApplyFeedbackMode(); // switch sampler feedback format to match m_args.m_feedbackMipRegionUsed
 
     bool m_demoMode{ false };
     bool m_benchmarkMode{ false };

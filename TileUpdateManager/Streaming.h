@@ -115,6 +115,25 @@ namespace Streaming
         }
     }
 
+    //==================================================
+    // dimensions of a texture that MIP_REGION_USED feedback can be decoded into
+    // the decode target must have the same mip count as the paired texture,
+    // and each mip must be at least as large as that mip's region grid.
+    // decode targets are shared between StreamingResources with the same requirements
+    //==================================================
+    struct MipRegionUsedDecodeDesc
+    {
+        UINT m_width{ 0 };
+        UINT m_height{ 0 };
+        UINT m_mipCount{ 0 };
+        bool operator<(const MipRegionUsedDecodeDesc& o) const
+        {
+            if (m_width != o.m_width) return m_width < o.m_width;
+            if (m_height != o.m_height) return m_height < o.m_height;
+            return m_mipCount < o.m_mipCount;
+        }
+    };
+
     // name threads so they are easy to identify in PIX timing captures and debuggers
     inline void SetThreadName(std::thread& in_thread, const wchar_t* in_name)
     {

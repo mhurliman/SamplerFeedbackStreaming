@@ -117,6 +117,14 @@ namespace Streaming
         ID3D12Resource* GetResolvedFeedback() const override { return m_resources->GetResolvedFeedback(); }
 #endif
 
+        // MIP_REGION_USED feedback: decode into a shared decode target, then copy each mip's region grid to the cpu
+        void ResolveFeedbackMipRegionUsed(ID3D12GraphicsCommandList1* out_pCmdList, ID3D12Resource* in_pDecodeTarget);
+        void ReadbackFeedbackMipRegionUsed(ID3D12GraphicsCommandList* out_pCmdList, ID3D12Resource* in_pDecodeTarget);
+        const MipRegionUsedDecodeDesc& GetMipRegionUsedDecodeDesc() const { return m_resources->GetMipRegionUsedDecodeDesc(); }
+
+        // switch feedback map format. must be called outside of BeginFrame()/EndFrame() with processing threads stopped
+        void SetFeedbackMode(ID3D12Device8* in_pDevice, SamplerFeedbackMode in_mode);
+
         // TUM needs this for barrier on packed mips
         ID3D12Resource* GetTiledResource() const override { return m_resources->GetTiledResource(); }
 
@@ -306,6 +314,13 @@ namespace Streaming
 
         // index to next min-mip feedback resolve target
         UINT m_readbackIndex;
+
+        // advance to the next readback buffer and record which frame's feedback it will hold
+        void QueueFeedbackReadback();
+
+        // min mip for tile (x,y) at the top mip, derived from MIP_REGION_USED feedback:
+        // the most detailed mip whose region covering (x,y) was sampled
+        UINT8 GetMinMipFromMipRegionUsed(const UINT8* in_pResolvedData, UINT in_x, UINT in_y) const;
 
         // if feedback is queued, it is ready to use after the render fence has reached this value
         // support having a feedback queued every frame (num swap buffers)

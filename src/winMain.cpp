@@ -223,6 +223,7 @@ void ParseCommandLine(CommandLineArgs& out_args)
 
     argParser.AddArg(L"-directStorage", [&]() { out_args.m_useDirectStorage = true; }, L"force enable DirectStorage");
     argParser.AddArg(L"-directStorageOff", [&]() { out_args.m_useDirectStorage = false; }, L"force disable DirectStorage");
+    argParser.AddArg(L"-mipRegionUsed", [&]() { out_args.m_feedbackMipRegionUsed = true; }, L"use MIP_REGION_USED sampler feedback instead of MIN_MIP");
     argParser.AddArg(L"-stagingSizeMB", out_args.m_stagingSizeMB, L"DirectStorage staging buffer size");
 
     argParser.AddArg(L"-captureTrace", [&]() { out_args.m_captureTrace = true; }, false, L"capture a trace of tile requests and submits (DS only)");
@@ -475,6 +476,7 @@ void LoadConfigFile(std::wstring& in_configFileName, CommandLineArgs& out_args)
             if (root.isMember("anisotropy")) out_args.m_anisotropy = root["anisotropy"].asUInt();
 
             if (root.isMember("directStorage")) out_args.m_useDirectStorage = root["directStorage"].asBool();
+            if (root.isMember("mipRegionUsed")) out_args.m_feedbackMipRegionUsed = root["mipRegionUsed"].asBool();
             if (root.isMember("stagingSizeMB")) out_args.m_stagingSizeMB = root["stagingSizeMB"].asUInt();
 
             if (root.isMember("animationrate")) out_args.m_animationRate = root["animationrate"].asFloat();

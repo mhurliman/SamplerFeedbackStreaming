@@ -63,6 +63,10 @@ public:
     // optionally, Map() and read back old value
     void ResolveTimer(ID3D12GraphicsCommandList* in_pCommandList, UINT in_index, bool in_mapReadback = true);
 
+    // resolve a contiguous range of timers, then Map() and read back the values resolved the previous time
+    // (as ResolveTimer). every timer in the range must have been begun and ended
+    void ResolveTimers(ID3D12GraphicsCommandList* in_pCommandList, UINT in_firstIndex, UINT in_numTimers);
+
     // map and read a timer. useful if we know a valid time is ready.
     float MapReadBack(UINT in_index);
 
@@ -242,6 +246,30 @@ inline void D3D12GpuTimer::ResolveTimer(ID3D12GraphicsCommandList* in_pCommandLi
         D3D12_RANGE emptyRange{ 0,0 };
         m_buffer->Unmap(0, &emptyRange);
     }
+}
+
+//-----------------------------------------------------------------------------
+//-----------------------------------------------------------------------------
+inline void D3D12GpuTimer::ResolveTimers(ID3D12GraphicsCommandList* in_pCommandList, UINT in_firstIndex, UINT in_numTimers)
+{
+    const UINT firstQuery = in_firstIndex * 2;
+    const UINT numQueries = in_numTimers * 2;
+    in_pCommandList->ResolveQueryData(m_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, firstQuery, numQueries, m_buffer.Get(), firstQuery * sizeof(UINT64));
+
+    UINT64* pTimestamps = nullptr;
+    const auto range = CD3DX12_RANGE(firstQuery * sizeof(UINT64), (firstQuery + numQueries) * sizeof(UINT64));
+    ThrowIfFailed(m_buffer->Map(0, &range, (void**)&pTimestamps));
+    for (UINT i = 0; i < in_numTimers; i++)
+    {
+        const UINT64 begin = pTimestamps[firstQuery + (i * 2)];
+        const UINT64 end = pTimestamps[firstQuery + (i * 2) + 1];
+        const UINT64 deltaTime = (end >= begin) ? (end - begin) : (begin - end);
+        m_times[in_firstIndex + i].first = float(deltaTime) / float(m_gpuFrequency);
+    }
+
+    // Unmap with an empty range (written range).
+    D3D12_RANGE emptyRange{ 0,0 };
+    m_buffer->Unmap(0, &emptyRange);
 }
 
 //-----------------------------------------------------------------------------

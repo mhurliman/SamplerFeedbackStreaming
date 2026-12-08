@@ -83,6 +83,28 @@ private:
 };
 
 //-----------------------------------------------------------------------------
+// exponential moving average: value += alpha * (sample - value)
+// smaller alpha is smoother but slower to respond. alpha = 2 / (N + 1) is roughly comparable to an N-sample average
+// negative samples (e.g. timers that do not yet have a valid result) are ignored
+//-----------------------------------------------------------------------------
+class ExponentialAverage
+{
+public:
+    ExponentialAverage(float in_alpha = 0.05f) : m_alpha(in_alpha) {}
+    void Update(float in_value)
+    {
+        if (in_value < 0) { return; }
+        if (m_initialized) { m_value += m_alpha * (in_value - m_value); }
+        else { m_value = in_value; m_initialized = true; } // start at the first sample rather than ramping up from 0
+    }
+    float Get() const { return m_value; }
+private:
+    float m_alpha;
+    float m_value{ 0 };
+    bool m_initialized{ false };
+};
+
+//-----------------------------------------------------------------------------
 //-----------------------------------------------------------------------------
 inline Timer::Timer()
 {
@@ -170,7 +192,11 @@ public:
     {
         m_values[m_index] = in_v;
         m_index = (m_index + 1) % m_values.size();
+        m_numUpdates++;
     }
+
+    // GetMostRecentDelta() is only meaningful after 2 updates
+    bool HasDelta() const { return m_numUpdates >= 2; }
 
     // add a delta since last time
     // internally uses a running sum
@@ -206,4 +232,5 @@ private:
     std::vector<UINT64> m_values;
     UINT m_index{ 0 };
     UINT64 m_sum{ 0 }; // if adding deltas, keep a running sum
+    UINT64 m_numUpdates{ 0 };
 };

@@ -62,6 +62,7 @@ SceneObjects::BaseObject::BaseObject(
         m_rootSignatureFB = in_pSharedObject->m_rootSignatureFB;
         m_pipelineState = in_pSharedObject->m_pipelineState;
         m_pipelineStateFB = in_pSharedObject->m_pipelineStateFB;
+        m_pipelineStateFBMipRegionUsed = in_pSharedObject->m_pipelineStateFBMipRegionUsed;
     }
     else
     {
@@ -174,7 +175,7 @@ SceneObjects::BaseObject::BaseObject(
 //-------------------------------------------------------------------------
 //-------------------------------------------------------------------------
 void SceneObjects::BaseObject::CreatePipelineState(
-    const wchar_t* in_ps, const wchar_t* in_psFB, const wchar_t* in_vs,
+    const wchar_t* in_ps, const wchar_t* in_psFB, const wchar_t* in_psFBMipRegionUsed, const wchar_t* in_vs,
     ID3D12Device* in_pDevice, UINT in_sampleCount,
     const D3D12_RASTERIZER_DESC& in_rasterizerDesc,
     const D3D12_DEPTH_STENCIL_DESC& in_depthStencilDesc)
@@ -226,6 +227,17 @@ void SceneObjects::BaseObject::CreatePipelineState(
         psoDesc.PS.pShaderBytecode = psFeedbackBytes.data();
 
         ThrowIfFailed(in_pDevice->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&m_pipelineStateFB)));
+    }
+
+    // and a third PSO for MIP_REGION_USED feedback maps (SamplerFeedbackMode::MipRegionUsed)
+    {
+        std::ifstream psFeedback(GetAssetFullPath(in_psFBMipRegionUsed), std::fstream::binary);
+        std::vector<char> psFeedbackBytes = std::vector<char>((std::istreambuf_iterator<char>(psFeedback)), std::istreambuf_iterator<char>());
+
+        psoDesc.PS.BytecodeLength = psFeedbackBytes.size();
+        psoDesc.PS.pShaderBytecode = psFeedbackBytes.data();
+
+        ThrowIfFailed(in_pDevice->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&m_pipelineStateFBMipRegionUsed)));
     }
 }
 
@@ -299,7 +311,7 @@ void SceneObjects::BaseObject::SetCommonPipelineState(ID3D12GraphicsCommandList1
     // 2. draw the object with a shader that calls WriteSamplerFeedback()
     if (m_feedbackEnabled)
     {
-        SetRootSigPsoFB(in_pCommandList);
+        SetRootSigPsoFB(in_pCommandList, in_drawParams.m_feedbackMipRegionUsed);
     }
     else
     {
@@ -470,7 +482,7 @@ SceneObjects::Terrain::Terrain(const std::wstring& in_filename,
 {
     D3D12_RASTERIZER_DESC rasterizerDesc = CD3DX12_RASTERIZER_DESC(D3D12_DEFAULT);
     D3D12_DEPTH_STENCIL_DESC depthStencilDesc = CD3DX12_DEPTH_STENCIL_DESC(D3D12_DEFAULT);
-    CreatePipelineState(L"terrainPS.cso", L"terrainPS-FB.cso", L"terrainVS.cso", in_pDevice, in_sampleCount, rasterizerDesc, depthStencilDesc);
+    CreatePipelineState(L"terrainPS.cso", L"terrainPS-FB.cso", L"terrainPS-FB-MRU.cso", L"terrainVS.cso", in_pDevice, in_sampleCount, rasterizerDesc, depthStencilDesc);
 
     D3D12_INDEX_BUFFER_VIEW indexBufferView{};
     D3D12_VERTEX_BUFFER_VIEW vertexBufferView{};
@@ -554,7 +566,7 @@ SceneObjects::Planet::Planet(const std::wstring& in_filename,
 {
     D3D12_RASTERIZER_DESC rasterizerDesc = CD3DX12_RASTERIZER_DESC(D3D12_DEFAULT);
     D3D12_DEPTH_STENCIL_DESC depthStencilDesc = CD3DX12_DEPTH_STENCIL_DESC(D3D12_DEFAULT);
-    CreatePipelineState(L"terrainPS.cso", L"terrainPS-FB.cso", L"terrainVS.cso", in_pDevice, in_sampleCount, rasterizerDesc, depthStencilDesc);
+    CreatePipelineState(L"terrainPS.cso", L"terrainPS-FB.cso", L"terrainPS-FB-MRU.cso", L"terrainVS.cso", in_pDevice, in_sampleCount, rasterizerDesc, depthStencilDesc);
 
     const UINT numLevelsOfDetail = SharedConstants::NUM_SPHERE_LEVELS_OF_DETAIL;
     CreateSphere(this, in_pDevice, in_assetUploader, in_sphereProperties, numLevelsOfDetail);
@@ -592,7 +604,7 @@ SceneObjects::Sky::Sky(const std::wstring& in_filename,
     D3D12_DEPTH_STENCIL_DESC depthStencilDesc = CD3DX12_DEPTH_STENCIL_DESC(D3D12_DEFAULT);
     depthStencilDesc.DepthEnable = false;
 
-    CreatePipelineState(L"skyPS.cso", L"skyPS-FB.cso", L"skyVS.cso", in_pDevice, in_sampleCount, rasterizerDesc, depthStencilDesc);
+    CreatePipelineState(L"skyPS.cso", L"skyPS-FB.cso", L"skyPS-FB-MRU.cso", L"skyVS.cso", in_pDevice, in_sampleCount, rasterizerDesc, depthStencilDesc);
 
     SphereGen::Properties sphereProperties;
     sphereProperties.m_numLong = 80;
